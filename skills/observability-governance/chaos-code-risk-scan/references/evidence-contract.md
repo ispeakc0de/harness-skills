@@ -35,6 +35,35 @@ MCP: `harness_create` with `resource_type: chaos_risk_scan`.
   CodeRepository chaos service whose `repoURL` and `module` match. A module
   with neither is rejected per finding and not stored.
 
+A CI pull request clone uses the same source object with these differences.
+`build_payload.py` emits them only when `--scan-type CIRiskScan` is passed.
+The default remains `CodeRepository`.
+
+```json
+{
+  "identity": "ci-scan-<repo>-<short-sha>-<yyyymmddhhmm>",
+  "name": "CI risk scan <repo>@<short-sha>",
+  "tags": ["ci-scan"],
+  "scanType": "CIRiskScan",
+  "detectionMethod": "External",
+  "source": {
+    "codeRepository": {
+      "repoURL": "github.com/acme/payments",
+      "branch": "feature",
+      "commitSHA": "<40-char sha>",
+      "provider": "github",
+      "scope": "pullRequest",
+      "pullRequestNumber": "42",
+      "targetBranch": "main",
+      "baseSHA": "<merge-base of target and HEAD>"
+    }
+  }
+}
+```
+
+`scope` `pullRequest` requires `pullRequestNumber`, `targetBranch`, and
+`baseSHA`. `baseSHA` is `git merge-base HEAD origin/<targetBranch>`.
+
 ## 2. Submit the findings
 
 MCP: `harness_execute` with `resource_type: chaos_risk_scan`,
@@ -72,6 +101,7 @@ MCP: `harness_execute` with `resource_type: chaos_risk_scan`,
 | `module` | Path inside the repo, or `.` for the root | Relative path with no `..` |
 | `severity`, `category`, `riskRuleName` | Not sent | Taken from the rule; any sent value is overwritten |
 | Count | One finding per (rule, module) | At most 100 findings per request |
+| `tags` | Omitted for a code scan. A CI pull request scan sends `["ciRange:pullRequest"]` | Stored as given. `ciRange:pullRequest` marks a finding from the pull request range |
 
 `validationType` is always `Passive` for code findings. A finding becomes
 `Confirmed` only when a chaos experiment's probe with

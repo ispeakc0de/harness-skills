@@ -5,17 +5,18 @@ description: >-
   experiment can prove (outbound calls without timeouts, retries without
   backoff, missing graceful shutdown, health checks that mask dependency
   state, unbounded queues and pools, local state), map each one to a generic
-  SourceCode risk rule, and report them to Harness as a CodeRepository risk
-  scan. Use when the user asks to scan a repo or service code for resilience
-  or chaos risks, or wants code findings they can verify with chaos
-  experiments. Do not use for manifest or pipeline risk scans (those run in
-  Harness), to create or run chaos experiments (use chaos-experiment), or for
-  security or code quality review. Trigger phrases: scan this repo for
-  resilience risks, chaos code scan, find chaos-provable risks, code risk
-  scan, resilience review of this service.
+  SourceCode risk rule, and report them to Harness. A clone with
+  DRONE_PULL_REQUEST set is a CIRiskScan and its summary is posted on the
+  pull request. Any other clone stays a CodeRepository scan and is not
+  commented. Use when the user asks to scan a repo or service code for
+  resilience or chaos risks, or when a CI pull request clone runs this skill.
+  Do not use for manifest or pipeline risk scans (those run in Harness), to
+  create or run chaos experiments (use chaos-experiment), or for security or
+  code quality review. Trigger phrases: scan this repo for resilience risks,
+  chaos code scan, find chaos-provable risks, code risk scan, CI risk scan.
 metadata:
   author: Harness
-  version: 1.0.1
+  version: 1.1.0
   mcp-server: harness-mcp-v2
   module: CHAOS
   summary: Scan a code repository for chaos-provable resilience risks and report them as a risk scan
@@ -28,7 +29,11 @@ compatibility: >-
 # Chaos Code Risk Scan
 
 Find resilience risks in a repository that a chaos experiment can turn into a
-pass/fail result, and send them to Harness as a `CodeRepository` risk scan.
+pass/fail result, and send them to Harness. When `$DRONE_PULL_REQUEST` is set,
+submit a `CIRiskScan` for that pull request and comment the summary on it.
+Otherwise submit a `CodeRepository` scan and do not comment. The choice comes
+from the clone, not from who started the pipeline. How a webhook and an
+execute API call produce that clone is in `references/ci-launch.md`.
 Harness then scores them, adds them to the scan report and, for modules linked
 to a chaos service, recommends experiments.
 
@@ -335,14 +340,36 @@ look it up and reuse it.
 
 ### Phase 9: Create the scan and submit
 
+Pass every remembered module as `--link MODULE=CHAOS_SERVICE_IDENTITY`. Omit a module
+that has no chaos service; its findings are not stored.
+
+When `$DRONE_PULL_REQUEST` is set, this is a CI pull request scan. `baseSHA` is
+the merge-base of `HEAD` and the target branch.
+
+```bash
+BASE=$(git merge-base HEAD "origin/${DRONE_TARGET_BRANCH}")
+python3 "$SKILL_DIR/scripts/build_payload.py" scan --inventory "$TMP/inventory.json" \
+  --scan-type CIRiskScan --scope pullRequest \
+  --pull-request "$DRONE_PULL_REQUEST" \
+  --target-branch "$DRONE_TARGET_BRANCH" \
+  --base-sha "$BASE" \
+  [--link services/api=payments-api ...] --out "$TMP/scan.json"
+python3 "$SKILL_DIR/scripts/build_payload.py" findings --findings "$TMP/valid.json" \
+  --range pullRequest --out "$TMP/findings.json"
+```
+
+Confirm `scanType` is `CIRiskScan` and `source.codeRepository` has `scope`
+`pullRequest`, `pullRequestNumber`, `targetBranch`, and `baseSHA`. Each finding
+is tagged `ciRange:pullRequest`.
+
+When `$DRONE_PULL_REQUEST` is empty, keep the code scan. Do not pass
+`--scan-type`, `--scope`, or `--range`.
+
 ```bash
 python3 "$SKILL_DIR/scripts/build_payload.py" scan --inventory "$TMP/inventory.json" \
   [--link services/api=payments-api ...] --out "$TMP/scan.json"
 python3 "$SKILL_DIR/scripts/build_payload.py" findings --findings "$TMP/valid.json" --out "$TMP/findings.json"
 ```
-
-Pass every remembered module as `--link MODULE=CHAOS_SERVICE_IDENTITY`. Omit a module
-that has no chaos service; its findings are not stored.
 
 `scan.json` stores both `source.codeRepository.branch` and `commitSHA`. Confirm
 both are present before creating the scan. Omit `branch` only when `HEAD` is detached.
@@ -374,7 +401,16 @@ explain how to verify each risk:
   `chaos-experiment` to build that experiment.
 - The scan report is available via `harness_execute(resource_type="chaos_risk_scan", action="report")`.
 
-End with this offer, naming each code-repository chaos service from this run.
+When `$DRONE_PULL_REQUEST` is set, write that summary to `$TMP/summary.md` and
+post it on the pull request. A failed comment is logged and does not undo the
+scan. Do not offer to attach a discovered service, and stop after the comment.
+
+```bash
+python3 "$SKILL_DIR/scripts/comment_pr.py" --body-file "$TMP/summary.md"
+```
+
+When `$DRONE_PULL_REQUEST` is empty, do not comment. End with this offer, naming
+each code-repository chaos service from this run.
 Do not list agents, services, or probes, and do not call update:
 
 > You can attach the code-repository chaos service `<identity>` to a discovered
