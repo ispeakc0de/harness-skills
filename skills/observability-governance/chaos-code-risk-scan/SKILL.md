@@ -15,7 +15,7 @@ description: >-
   scan, resilience review of this service.
 metadata:
   author: Harness
-  version: 1.0.2
+  version: 1.0.3
   mcp-server: harness-mcp-v2
   module: CHAOS
   summary: Scan a code repository for chaos-provable resilience risks and report them as a risk scan
@@ -71,6 +71,13 @@ temporary directory, not in the user's repository.
 3. Run `git -C "$REPO" status --porcelain`. Evidence is validated against `HEAD`. If the tree is dirty,
    continue and say in the summary that uncommitted files were ignored.
 4. The repository needs an `origin` remote; risks are keyed to it. Stop if it has none.
+5. CI pull request scan: when `DRONE_PULL_REQUEST` is a positive integer, this run
+   scans that pull request. Also read `DRONE_BRANCH` (the head branch),
+   `DRONE_TARGET_BRANCH`, `DRONE_COMMIT_SHA`, and `DRONE_REPO_LINK` when they are
+   set. Pass `--pr` with that number to `build_payload.py scan`. An empty value
+   or the text `null` is a code scan; do not pass `--pr`. Both kinds use
+   `scanType` `CodeRepository`. A CI scan is named and tagged `ci-scan` and its
+   description is the pull request number.
 
 ### Phase 2: Last scan of this branch, then inventory
 
@@ -341,12 +348,13 @@ look it up and reuse it.
 
 ```bash
 python3 "$SKILL_DIR/scripts/build_payload.py" scan --inventory "$TMP/inventory.json" \
-  [--link services/api=payments-api ...] --out "$TMP/scan.json"
+  [--link services/api=payments-api ...] [--pr "$DRONE_PULL_REQUEST"] --out "$TMP/scan.json"
 python3 "$SKILL_DIR/scripts/build_payload.py" findings --findings "$TMP/valid.json" --out "$TMP/findings.json"
 ```
 
 Pass every remembered module as `--link MODULE=CHAOS_SERVICE_IDENTITY`. Omit a module
-that has no chaos service; its findings are not stored.
+that has no chaos service; its findings are not stored. Add `--pr` only when
+`DRONE_PULL_REQUEST` is a positive integer.
 
 `scan.json` stores both `source.codeRepository.branch` and `commitSHA`. Confirm
 both are present before creating the scan. Omit `branch` only when `HEAD` is detached.

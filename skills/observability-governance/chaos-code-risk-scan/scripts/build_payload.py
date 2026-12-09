@@ -51,14 +51,25 @@ def parse_links(links: List[str]) -> List[dict]:
     return out
 
 
-def build_scan(inventory: dict, links: List[str]) -> dict:
+def pull_request_number(pr: Optional[str]) -> str:
+    text = (pr or "").strip()
+    if text.isdigit() and int(text) > 0:
+        return text
+    return ""
+
+
+def build_scan(inventory: dict, links: List[str], pr: Optional[str] = None) -> dict:
     repo = inventory["repo"]
     repo_url, commit = repo.get("repoURL"), repo.get("commitSHA")
     if not repo_url:
         raise SystemExit("error: the repository has no origin remote; set one so risks can be keyed to it")
     repo_name = repo_url.rsplit("/", 1)[-1]
     short = commit[:8]
-    identity = "code-scan-{}-{}-{}".format(slug(repo_name)[:30], short, time.strftime("%Y%m%d%H%M"))
+    pr_number = pull_request_number(pr)
+    if pr_number:
+        identity = "ci-scan-{}-pr-{}-{}".format(slug(repo_name)[:24], pr_number, time.strftime("%Y%m%d%H%M"))
+    else:
+        identity = "code-scan-{}-{}-{}".format(slug(repo_name)[:30], short, time.strftime("%Y%m%d%H%M"))
 
     modules = {m["path"] for m in inventory.get("modules", [])}
     linked = parse_links(links)
@@ -71,14 +82,25 @@ def build_scan(inventory: dict, links: List[str]) -> dict:
         source["branch"] = repo["branch"]
     if linked:
         source["linkedServices"] = linked
-    return {
+    if pr_number:
+        name = "CI scan {} PR {}@{}".format(repo_name, pr_number, short)
+        tags = ["ci-scan"]
+        description = "Pull request {}.".format(pr_number)
+    else:
+        name = "Code scan {}@{}".format(repo_name, short)
+        tags = ["code-scan"]
+        description = ""
+    body = {
         "identity": identity,
-        "name": "Code scan {}@{}".format(repo_name, short),
-        "tags": ["code-scan"],
+        "name": name,
+        "tags": tags,
         "scanType": "CodeRepository",
         "detectionMethod": "External",
         "source": {"codeRepository": source},
     }
+    if description:
+        body["description"] = description
+    return body
 
 
 def build_findings(validated) -> dict:
@@ -102,6 +124,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     scan = sub.add_parser("scan")
     scan.add_argument("--inventory", required=True)
     scan.add_argument("--link", action="append", default=[], help="MODULE=CHAOS_SERVICE_IDENTITY (repeatable)")
+    scan.add_argument("--pr", default="", help="Pull request number. A positive integer makes this a CI scan.")
     scan.add_argument("--out", default="-")
     fnd = sub.add_parser("findings")
     fnd.add_argument("--findings", required=True, help="validate_evidence.py output")
@@ -109,7 +132,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "scan":
-        write_json(args.out, build_scan(load_json(args.inventory), args.link))
+        write_json(args.out, build_scan(load_json(args.inventory), args.link, args.pr))
     else:
         write_json(args.out, build_findings(load_json(args.findings)))
     return 0
