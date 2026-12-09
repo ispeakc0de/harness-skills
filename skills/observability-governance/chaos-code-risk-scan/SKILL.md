@@ -376,7 +376,7 @@ and submit `{"findings": []}`. That records this commit as the next baseline so
 the same diff is not read again. Do not do this for `unchanged` unless
 `CHAOS_RISK_SCAN_ID` is set.
 
-When `CHAOS_RISK_SCAN_ID` is set, that scan was created as PENDING before this
+When `CHAOS_RISK_SCAN_ID` is set, that scan was created as QUEUED before this
 run. Do not call `harness_create`.
 
 1. After the clone, `harness_update` that scan with `confirm: true`,
