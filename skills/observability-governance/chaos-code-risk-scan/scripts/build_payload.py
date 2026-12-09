@@ -10,22 +10,17 @@ Usage:
 """
 
 import argparse
-import re
 import sys
 import time
 from typing import List, Optional
 
-from _common import MAX_FINDINGS, load_json, normalize_module, unwrap_list, write_json
+from _common import MAX_FINDINGS, load_json, normalize_module, slug, unwrap_list, write_json
 
 FINDING_FIELDS = (
     "riskRuleId", "riskName", "description", "impact", "module",
     "evidence", "remediation", "resilienceTestingRec", "codeLocations", "callSiteCount",
 )
 PROVIDERS = {"github.com": "github", "gitlab.com": "gitlab", "bitbucket.org": "bitbucket"}
-
-
-def slug(s: str) -> str:
-    return re.sub(r"-+", "-", re.sub(r"[^a-z0-9-]", "-", s.lower())).strip("-")
 
 
 def provider_for(repo_url: str) -> str:
@@ -58,7 +53,7 @@ def pull_request_number(pr: Optional[str]) -> str:
     return ""
 
 
-def build_scan(inventory: dict, links: List[str], pr: Optional[str] = None) -> dict:
+def build_scan(inventory: dict, links: List[str], pr: Optional[str] = None, target_branch: Optional[str] = None) -> dict:
     repo = inventory["repo"]
     repo_url, commit = repo.get("repoURL"), repo.get("commitSHA")
     if not repo_url:
@@ -86,15 +81,22 @@ def build_scan(inventory: dict, links: List[str], pr: Optional[str] = None) -> d
         name = "CI scan {} PR {}@{}".format(repo_name, pr_number, short)
         tags = ["ci-scan"]
         description = "Pull request {}.".format(pr_number)
+        scan_type = "CIRiskScan"
+        source["scope"] = "pullRequest"
+        source["pullRequestNumber"] = pr_number
+        target = (target_branch or "").strip()
+        if target and target.lower() != "null":
+            source["targetBranch"] = target
     else:
         name = "Code scan {}@{}".format(repo_name, short)
         tags = ["code-scan"]
         description = ""
+        scan_type = "CodeRepository"
     body = {
         "identity": identity,
         "name": name,
         "tags": tags,
-        "scanType": "CodeRepository",
+        "scanType": scan_type,
         "detectionMethod": "External",
         "source": {"codeRepository": source},
     }
@@ -124,7 +126,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     scan = sub.add_parser("scan")
     scan.add_argument("--inventory", required=True)
     scan.add_argument("--link", action="append", default=[], help="MODULE=CHAOS_SERVICE_IDENTITY (repeatable)")
-    scan.add_argument("--pr", default="", help="Pull request number. A positive integer makes this a CI scan.")
+    scan.add_argument("--pr", default="", help="Pull request number. A positive integer makes this a CIRiskScan.")
+    scan.add_argument("--target-branch", default="", help="Pull request target branch, stored on a CIRiskScan.")
     scan.add_argument("--out", default="-")
     fnd = sub.add_parser("findings")
     fnd.add_argument("--findings", required=True, help="validate_evidence.py output")
@@ -132,7 +135,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "scan":
-        write_json(args.out, build_scan(load_json(args.inventory), args.link, args.pr))
+        write_json(args.out, build_scan(load_json(args.inventory), args.link, args.pr, args.target_branch))
     else:
         write_json(args.out, build_findings(load_json(args.findings)))
     return 0
