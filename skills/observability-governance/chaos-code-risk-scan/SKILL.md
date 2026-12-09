@@ -15,7 +15,7 @@ description: >-
   scan, resilience review of this service.
 metadata:
   author: Harness
-  version: 1.0.1
+  version: 1.0.2
   mcp-server: harness-mcp-v2
   module: CHAOS
   summary: Scan a code repository for chaos-provable resilience risks and report them as a risk scan
@@ -37,9 +37,9 @@ verify snippets; you only map verified facts to rules and write the
 explanation; the server re-validates everything.
 
 One prompt runs the whole flow. Do not ask the user to choose an org, project, module,
-service, rule, or to approve a create or a submit. The only stops are a missing
-`origin` remote, or a tool error that a single retry does not clear. Report those
-at the end; do not pause the scan to ask how to proceed.
+service, rule, or to approve a create or a submit. The only stops are no git checkout
+under the workspace, a checkout with no `origin` remote, or a tool error that a single
+retry does not clear. Report those at the end; do not pause the scan to ask how to proceed.
 
 Pass `confirm: true` on every `harness_create` and on the attach update below.
 If a write is blocked because no confirmation prompt could be shown, retry that
@@ -63,8 +63,12 @@ temporary directory, not in the user's repository.
 
 1. Use the org and project already configured for Harness MCP. State them:
    `Working in org=..., project=...`. Do not ask.
-2. Repository root: the path the user named, otherwise the workspace root that is a git repo.
-3. Run `git status --porcelain`. Evidence is validated against `HEAD`. If the tree is dirty,
+2. Repository root (`$REPO`): the path the user named. Otherwise use the workspace
+   root when it is a git repo. When it is not, use the child directory of the workspace
+   (`$HARNESS_WORKSPACE`, usually `/harness`) that is a git repo with an `origin` remote.
+   A Git Clone step checks the repository out at `/harness/<repo>`, so `/harness` itself
+   is often not the git root. Stop only when no such directory exists.
+3. Run `git -C "$REPO" status --porcelain`. Evidence is validated against `HEAD`. If the tree is dirty,
    continue and say in the summary that uncommitted files were ignored.
 4. The repository needs an `origin` remote; risks are keyed to it. Stop if it has none.
 
@@ -473,7 +477,7 @@ module and 100 per scan; the validator enforces both.
 | Custom service exists for the same repo URL and module on another branch | Reuse that custom service and its chaos service. Do not create one for this branch. Branch and commit are stored on the scan |
 | `coverage.py` reports a bad disposition | The `reason` must be from the allowed list and `mitigation` must be an existing file and line at `HEAD` |
 | Baseline scan listed but `harness_get` returns 404 | It was deleted. Run a full scan and note that no baseline existed |
-| `not a git work tree` | Point `--repo` at the repository root |
+| `not a git work tree` or `/harness` is not a git repo | Set `$REPO` to the child directory that has an `origin` remote. Git Clone checks out to `/harness/<repo>` |
 | Baseline commit is not an ancestor of HEAD | Inventory falls back to a full scan. This happens after a rebase or on a branch with no previous scan |
 | `the repository has no origin remote` | Add an `origin` remote; risks are keyed by repo URL |
 | `snippet does not match the file` | Copy the snippet from the file at `HEAD`; check the line range covers it |
