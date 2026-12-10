@@ -13,6 +13,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -71,13 +72,40 @@ def _lines(finding: dict) -> str:
     return " (lines {})".format(", ".join(str(line) for line in seen))
 
 
-def _files(rows: list) -> str:
+# Code tokens GitHub should render in a fixed-width span: calls, paths, and hump identifiers.
+_CODEISH = re.compile(
+    r"(?<![`\w])("
+    r"&?[A-Za-z_][\w.]*\{\}"
+    r"|[A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)+(?:\([^)\n]{0,60}\))?"
+    r"|(?:[\w.-]+/)+[\w.-]+\.[A-Za-z0-9]+"
+    r"|/(?:[\w.*{}-]+/)+[\w.*{}-]+"
+    r"|/[A-Za-z0-9_-]+"
+    r"|[A-Za-z][a-z0-9]+(?:[A-Z][a-z0-9]+)+"
+    r"|[a-z]+(?:[A-Z][a-z0-9]+)+"
+    r")(?![`\w])"
+)
+
+
+def _md_code(value: str) -> str:
+    return "`{}`".format(value.replace("`", "'"))
+
+
+def _inline_code(text: str) -> str:
+    return _CODEISH.sub(lambda match: _md_code(match.group(0)), text)
+
+
+def _file_paths(rows: list) -> list:
     seen = []
     for finding in rows:
         for loc in finding.get("codeLocations") or []:
             path = loc.get("file") or ""
             if path and path not in seen:
                 seen.append(path)
+    return seen
+
+
+def _files(rows: list) -> str:
+    seen = [_md_code(path) for path in _file_paths(rows)]
     if not seen:
         return ""
     if len(seen) == 1:
@@ -88,20 +116,43 @@ def _files(rows: list) -> str:
 
 
 def _risk_line(severity: str, finding: dict) -> str:
-    name = finding.get("riskName") or finding.get("riskRuleId") or "Risk"
-    if not name.endswith("."):
-        name += "."
-    sentence = _first_sentence(finding.get("description") or "")
-    prefix = "{} {}".format(severity, name) if severity else name
-    lines = _lines(finding)
-    if lines and sentence.endswith("."):
-        sentence = sentence[:-1]
-    line = "{} {}".format(prefix, sentence) if sentence else prefix
-    if lines:
-        return line + lines + "."
-    if line.endswith("."):
-        return line
-    return line + "."
+    name = (finding.get("riskName") or finding.get("riskRuleId") or "Risk").strip().rstrip(".")
+    sentence = _inline_code(_first_sentence(finding.get("description") or "").rstrip("."))
+    loc = _lines(finding)
+    detail = sentence
+    if loc and "(lines " not in detail:
+        detail = "{}{}".format(detail, loc) if detail else loc.strip()
+    head = "**{}** {}".format(severity, name) if severity else name
+    if detail:
+        return "{}: {}.".format(head, detail)
+    return head + "."
+
+
+def _scans_link() -> str:
+    account = (os.environ.get("HARNESS_ACCOUNT_ID") or "").strip()
+    org = (os.environ.get("HARNESS_ORG_ID") or os.environ.get("HARNESS_ORG") or "").strip()
+    project = (os.environ.get("HARNESS_PROJECT_ID") or os.environ.get("HARNESS_PROJECT") or "").strip()
+    base = (os.environ.get("HARNESS_BASE_URL") or os.environ.get("HARNESS_UI_URL") or "").strip().rstrip("/")
+    execution = (os.environ.get("HARNESS_EXECUTION_URL") or "").strip()
+    matched = re.match(r"(https?://[^/]+)/ng/account/([^/]+)/", execution)
+    if matched:
+        base = base or matched.group(1)
+        account = account or matched.group(2)
+    if not (account and org and project and base):
+        return ""
+    url = "{}/ng/account/{}/module/chaos/orgs/{}/projects/{}/scans/ci-risk".format(base, account, org, project)
+    return "[All CI Risk Scans]({})".format(url)
+
+
+def _commit_line(source: dict) -> str:
+    full = (source.get("commitSHA") or "").strip()
+    shown = full[:12]
+    repo = github_repo(source.get("repoURL") or "")
+    if repo and full:
+        owner, name = repo
+        url = "https://github.com/{}/{}/commit/{}".format(owner, name, full)
+        return "**Commit:** [{}]({})".format(_md_code(shown), url)
+    return "**Commit:** {}".format(_md_code(shown))
 
 
 def comment_body(scan: dict, findings: dict, rules=None, coverage=None, score=None) -> str:
@@ -119,23 +170,26 @@ def comment_body(scan: dict, findings: dict, rules=None, coverage=None, score=No
     counts = {level: len(grouped[level]) for level in _SEVERITY_ORDER if grouped[level]}
     count_text = ", ".join("{} {}".format(counts[level], level.lower()) for level in _SEVERITY_ORDER if level in counts)
     noun = "resilience risk" if len(rows) == 1 else "resilience risks"
-    summary = "Found {} {} in this pull request".format(len(rows), noun)
+    summary = "Found **{}** {} in this pull request".format(len(rows), noun)
     if count_text:
-        summary += " ({})".format(count_text)
+        bold_counts = ", ".join(
+            "**{}** {}".format(counts[level], level.lower()) for level in _SEVERITY_ORDER if level in counts
+        )
+        summary += " ({})".format(bold_counts)
     files = _files(rows)
     actionable = None
     if isinstance(coverage, dict):
         actionable = (coverage.get("summary") or {}).get("actionable")
     if actionable is not None and files:
-        summary += ", covering all {} actionable facts in {}".format(actionable, files)
+        summary += ", covering all **{}** actionable facts in {}".format(actionable, files)
     elif files:
         summary += " in {}".format(files)
     summary += "."
     if score in (None, ""):
-        score_line = "RR Score: not available."
+        score_line = "**RR Score:** not available."
     else:
-        score_line = "RR Score: {}.".format(score)
-    lines = ["Harness CI Risk Scan", "", summary, "", score_line, ""]
+        score_line = "**RR Score:** {}.".format(score)
+    lines = ["# Harness CI Risk Scan", "", "---", "", summary, "", score_line, ""]
     top = []
     rest = []
     for level in _SEVERITY_ORDER:
@@ -145,16 +199,21 @@ def comment_body(scan: dict, findings: dict, rules=None, coverage=None, score=No
     for finding in other:
         rest.append(_risk_line("", finding))
     if top:
-        lines.extend(["Top risks", *top, ""])
+        lines.extend(["## Top risks", "", *["- {}".format(item) for item in top], ""])
     if rest:
-        lines.extend(["Other risks", *rest, ""])
+        lines.extend(["## Other risks", "", *["- {}".format(item) for item in rest], ""])
+    link = _scans_link()
+    if link:
+        lines.extend([link, ""])
     identity = scan.get("identity") or ""
+    status = str(scan.get("status") or "").strip()
     if identity:
-        lines.append("Scan identity: {}".format(identity))
+        scan_line = "**Scan:** {}".format(_md_code(identity))
+        if status:
+            scan_line += " ({})".format(status)
     else:
-        lines.append("Scan identity (not created):")
-    commit = (source.get("commitSHA") or "")[:12]
-    lines.extend(["", "Commit: {}".format(commit)])
+        scan_line = "**Scan:** not created."
+    lines.extend([scan_line, "", _commit_line(source)])
     return "\n".join(lines)
 
 
