@@ -5,8 +5,9 @@ description: >-
   experiment can prove (outbound calls without timeouts, retries without
   backoff, missing graceful shutdown, health checks that mask dependency
   state, unbounded queues and pools, local state), map each one to a generic
-  SourceCode risk rule, and report them to Harness as a CodeRepository risk
-  scan. Use when the user asks to scan a repo or service code for resilience
+  SourceCode risk rule, and report them to Harness as a CIRiskScan when
+  DRONE_PULL_REQUEST is a positive integer, otherwise as a CodeRepository
+  risk scan. Use when the user asks to scan a repo or service code for resilience
   or chaos risks, or wants code findings they can verify with chaos
   experiments. Do not use for manifest or pipeline risk scans (those run in
   Harness), to create or run chaos experiments (use chaos-experiment), or for
@@ -15,7 +16,7 @@ description: >-
   scan, resilience review of this service.
 metadata:
   author: Harness
-  version: 1.0.4
+  version: 1.0.5
   mcp-server: harness-mcp-v2
   module: CHAOS
   summary: Scan a code repository for chaos-provable resilience risks and report them as a risk scan
@@ -28,7 +29,8 @@ compatibility: >-
 # Chaos Code Risk Scan
 
 Find resilience risks in a repository that a chaos experiment can turn into a
-pass/fail result, and send them to Harness as a `CodeRepository` risk scan.
+pass/fail result, and send them to Harness as a `CIRiskScan` for a pull
+request or a `CodeRepository` risk scan otherwise.
 Harness then scores them, adds them to the scan report and, for modules linked
 to a chaos service, recommends experiments.
 
@@ -81,21 +83,29 @@ temporary directory, not in the user's repository.
    `pullRequest`, and `pullRequestNumber`. Do not send `CodeRepository` for a
    pull request scan. The script sets the type; do not rewrite `scan.json`.
 
-### Phase 2: Last scan of this branch, then inventory
+### Phase 2: Last scan of this type, then inventory
 
-Look up the previous scan of this repository and this branch before reading
-any source. Branch and commit live on the scan. One code-repository custom
-service covers every branch of a module; reuse it whether this is a first scan,
-a diff, or a skip. Do not create another service because the branch changed.
+Phase 1 already chose the scan type. Look up only that type before reading
+any source. A `CodeRepository` scan is never the baseline for a `CIRiskScan`,
+and a `CIRiskScan` is never the baseline for a `CodeRepository` scan. The same
+commit on the other type does not skip this run.
 
-Decide from the newest scan whose `source.codeRepository.repoURL` matches this
-origin (host/org/repo, no scheme) and whose `branch` is the current branch.
-A scan of any other branch is not a baseline.
+One code-repository custom service covers every branch of a module; reuse it
+whether this is a first scan, a diff, or a skip. Do not create another service
+because the branch changed.
 
-| Previous scan of this branch | What to do |
+| Chosen type | List filter | A previous scan counts when |
+|---|---|---|
+| CI pull request (`DRONE_PULL_REQUEST` is a positive integer) | `scan_type: "CIRiskScan"` | `repoURL` matches and `pullRequestNumber` is this pull request |
+| Code scan | `scan_type: "CodeRepository"` | `repoURL` matches and `branch` is the current branch |
+
+`repoURL` is host/org/repo with no scheme. A scan of another pull request, or
+another branch, is not a baseline.
+
+| Previous scan of this type | What to do |
 |---|---|
 | None | Full inventory. Create a new scan of the whole tree. |
-| Same `commitSHA` as `HEAD` | Skip. Do not inventory, fetch rules, create services, or create a scan. Say which branch and commit were already scanned, then stop. |
+| Same `commitSHA` as `HEAD` | Skip. Do not inventory, fetch rules, create services, or create a scan. Say which scan type, branch, pull request, and commit were already scanned, then stop. |
 | Different `commitSHA` | Diff only. Pass that commit as `--since` and scan files changed between it and `HEAD`. Create a new scan that records this commit. |
 
 If that previous commit is not an ancestor of `HEAD` (a rebase, or a commit git
@@ -110,15 +120,15 @@ git -C "$REPO" rev-parse --abbrev-ref HEAD
 git -C "$REPO" rev-parse HEAD
 ```
 
-2. `harness_list(resource_type="chaos_risk_scan", filters={scan_type: "CodeRepository", sort_field: "lastUpdated", sort_ascending: false})`.
-   Take the newest scan for this `repoURL` and this `branch`. If a list item has
-   no `source`, `harness_get` that scan. A scan with an empty branch matches only
-   when no same-branch scan exists. A scan that is listed but returns 404 on
-   `harness_get` was deleted: treat it as no baseline, and say so in the summary.
-   Keep the baseline scan identity; Phase 4 uses it for the regression check.
-   Compare its `commitSHA` to `HEAD` and follow the table above. Stop here when
-   they are equal.
-3. Run inventory. Pass `--since <commitSHA>` only for a same-branch baseline
+2. `harness_list(resource_type="chaos_risk_scan", filters={scan_type: "<CIRiskScan or CodeRepository from the table>", sort_field: "lastUpdated", sort_ascending: false})`.
+   Take the newest scan that matches the row for this type. If a list item has
+   no `source`, `harness_get` that scan. Ignore scans of the other type. A code
+   scan with an empty branch matches only when no same-branch code scan exists.
+   A scan that is listed but returns 404 on `harness_get` was deleted: treat it
+   as no baseline, and say so in the summary. Keep the baseline scan identity;
+   Phase 4 uses it for the regression check. Compare its `commitSHA` to `HEAD`
+   and follow the table above. Stop here when they are equal.
+3. Run inventory. Pass `--since <commitSHA>` only for a same-type baseline
    with a different commit. Start at `--max-per-kind 80` so a large module is not scanned twice.
 
 ```bash
@@ -130,10 +140,11 @@ python3 "$SKILL_DIR/scripts/inventory.py" --repo "$REPO" --out "$TMP/inventory.j
 
 - `diff` — facts cover only files changed since `repo.baseCommit`. Map and submit
   only those. Open only files cited by facts. Create the scan.
-- `full` — this branch has no previous scan, or its commit cannot bound a diff.
-  Scan the tree as usual and create the scan.
-- `unchanged` — `HEAD` is the commit already scanned. This is the same skip as
-  step 2. Do not fetch rules, create services, or create a scan. Stop.
+- `full` — this pull request or branch has no previous scan of this type, or
+  its commit cannot bound a diff. Scan the tree as usual and create the scan.
+- `unchanged` — `HEAD` is the commit already scanned for this scan type. This
+  is the same skip as step 2. Do not fetch rules, create services, or create a
+  scan. Stop. A code scan of this commit does not make a CI run unchanged.
 
 5. Before opening any source file, compare `counts` with the facts kept. If any
    module and kind has a higher count than the facts kept for it, re-run
@@ -376,8 +387,9 @@ and submit `{"findings": []}`. That records this commit as the next baseline so
 the same diff is not read again. Do not do this for `unchanged` unless
 `CHAOS_RISK_SCAN_ID` is set.
 
-When `CHAOS_RISK_SCAN_ID` is set, that scan was created as QUEUED before this
-run. Do not call `harness_create`.
+When `CHAOS_RISK_SCAN_ID` is set to a scan identity, that scan was created as
+QUEUED before this run. Do not call `harness_create`. An empty value or the
+text `null` means it is not set.
 
 1. After the clone, `harness_update` that scan with `confirm: true`,
    `status` `ANALYSING`, and `source.codeRepository` set from the inventory
@@ -404,11 +416,20 @@ When `CHAOS_RISK_SCAN_ID` is empty, create the scan as before:
 
 ```bash
 python3 "$SKILL_DIR/scripts/pr_comment.py" --repo "$REPO" --pr "$DRONE_PULL_REQUEST" \
-  --scan "$TMP/scan.json" --findings "$TMP/findings.json"
+  --scan "$TMP/scan.json" --findings "$TMP/findings.json" \
+  --rules "$TMP/rules.json" --coverage "$TMP/coverage.json"
 ```
+
+After submit, `harness_get` the scan and pass `--score` with `riskSummary.score`
+when that field is present.
 
 Skip this when `DRONE_PULL_REQUEST` is empty or `null`. If the script prints
 `comment not posted` or `comment skipped`, say that in the summary and continue.
+The script posts only when `GITHUB_TOKEN`, `GH_TOKEN`, or `DRONE_NETRC_PASSWORD`
+is set. Do not fetch or decrypt a secret. The trigger copies the GitHub
+connector's token secret into `GITHUB_TOKEN`, and Harness resolves that value
+before this step starts. An empty value or the text `null` means the connector
+has no token secret.
 
 ### Phase 10: Summarise
 
@@ -533,7 +554,7 @@ module and 100 per scan; the validator enforces both.
 | `the repository has no origin remote` | Add an `origin` remote; risks are keyed by repo URL |
 | Stored repo URL starts with `127.0.0.1/proxy/` | Use inventory `repo.repoURL`. The git broker prefix is not the repository |
 | Service identity ends in `-root` on a single-module repo | Use the module's `serviceIdentity`. `root` is only for the `.` module of a monorepo |
-| Pull request has no scan comment | `pr_comment.py` runs after submit. A missing token prints `comment not posted` and the scan still stands |
+| Pull request has no scan comment | `pr_comment.py` runs after submit and uses `GITHUB_TOKEN`, which the trigger fills from the GitHub connector token secret. A missing token prints `comment not posted` and the scan still stands |
 | `snippet does not match the file` | Copy the snippet from the file at `HEAD`; check the line range covers it |
 | `names none of the rule faults` | Mention one of the rule's `spec.faults` in `resilienceTestingRec` |
 | `rule ... is not in the fetched rule list` | Re-fetch rules after creating one in Phase 5 |
