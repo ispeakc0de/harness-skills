@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Write the CI scan summary for the pipeline comment step.
+"""Post the CI scan summary as a GitHub pull request comment.
 
-The agent container never receives a GitHub token. This script writes
-/harness/pr-comment.md. The following Run step posts that file.
+The agent image replaces GITHUB_TOKEN with an hbroker- placeholder. This
+script sends that placeholder to the in-container broker, which puts the
+real token on the request to api.github.com. A rejected request is printed
+and exits 0. The scan is already stored.
 
 Usage:
   pr_comment.py --repo REPO --pr N --scan scan.json --findings findings.json --rules rules.json --coverage coverage.json --score 42
@@ -10,12 +12,17 @@ Usage:
 
 import argparse
 import json
+import os
 import sys
+import urllib.error
+import urllib.request
+
+from _common import normalize_repo_url
 
 _SEVERITY_ORDER = ("Critical", "High", "Medium", "Low")
 _TOP_SEVERITIES = {"Critical", "High"}
-_COMMENT_MARKER = "<!-- harness-ci-risk-scan -->"
-_DEFAULT_OUT = "/harness/pr-comment.md"
+_BROKER_TOKEN_PREFIX = "hbroker-"
+_DEFAULT_BROKER = "http://127.0.0.1:8443"
 
 
 def _rule_severity(rules: dict) -> dict:
@@ -151,6 +158,60 @@ def comment_body(scan: dict, findings: dict, rules=None, coverage=None, score=No
     return "\n".join(lines)
 
 
+def github_token() -> str:
+    for name in ("GITHUB_TOKEN", "GH_TOKEN", "DRONE_NETRC_PASSWORD"):
+        value = (os.environ.get(name) or "").strip()
+        if value and value.lower() != "null":
+            return value
+    return ""
+
+
+def github_repo(repo_url: str):
+    normalized = normalize_repo_url(repo_url) or ""
+    host, _, path = normalized.partition("/")
+    if host != "github.com" or "/" not in path:
+        return None
+    owner, _, name = path.partition("/")
+    if not owner or not name:
+        return None
+    return owner, name
+
+
+def broker_comment_url(path: str) -> str:
+    """Local broker URL for a GitHub API path.
+
+    GITHUB_API_URL is rewritten to http://127.0.0.1:8443/proxy/api.github.com
+    when the agent step sets it. That also allowlists api.github.com.
+    """
+    configured = (os.environ.get("GITHUB_API_URL") or "").strip().rstrip("/")
+    marker = "/proxy/api.github.com"
+    if marker in configured and configured.startswith("http://"):
+        base = configured.split(marker, 1)[0].rstrip("/")
+        return base + marker + path
+    broker = (os.environ.get("HARNESS_BROKER_URL") or _DEFAULT_BROKER).strip().rstrip("/")
+    return broker + marker + path
+
+
+def post(url: str, body: str, token: str) -> None:
+    payload = json.dumps({"body": body}).encode("utf-8")
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "User-Agent": "harness-ci-risk-scan",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if token:
+        headers["Authorization"] = "Bearer {}".format(token)
+    request = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    if url.startswith("http://127.0.0.1") or url.startswith("http://localhost"):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        response = opener.open(request, timeout=30)
+    else:
+        response = urllib.request.urlopen(request, timeout=30)
+    with response:
+        response.read()
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True)
@@ -160,7 +221,6 @@ def main(argv=None) -> int:
     parser.add_argument("--rules", default="", help="Rule catalog JSON. Supplies severity for each riskRuleId.")
     parser.add_argument("--coverage", default="", help="coverage.py JSON. Supplies the actionable fact count.")
     parser.add_argument("--score", default="", help="riskSummary.score from the stored scan. Empty prints not available.")
-    parser.add_argument("--out", default=_DEFAULT_OUT, help="Comment file the pipeline Run step posts.")
     args = parser.parse_args(argv)
 
     pr = args.pr.strip()
@@ -179,14 +239,28 @@ def main(argv=None) -> int:
     if args.coverage:
         with open(args.coverage, encoding="utf-8") as handle:
             coverage = json.load(handle)
+    source = (scan.get("source") or {}).get("codeRepository") or {}
+    repo = github_repo(source.get("repoURL") or "")
+    if repo is None:
+        print("comment skipped: repo URL is not github.com/org/repo ({})".format(source.get("repoURL")))
+        return 0
+    owner, name = repo
+    path = "/repos/{}/{}/issues/{}/comments".format(owner, name, pr)
     body = comment_body(scan, findings, rules, coverage, args.score)
-    if _COMMENT_MARKER not in body:
-        body = _COMMENT_MARKER + "\n" + body
-    with open(args.out, "w", encoding="utf-8") as handle:
-        handle.write(body)
-        if not body.endswith("\n"):
-            handle.write("\n")
-    print("comment written to {}".format(args.out))
+    token = github_token()
+    if not token:
+        print("comment not posted: no GitHub token")
+        return 0
+    if token.startswith(_BROKER_TOKEN_PREFIX):
+        url = broker_comment_url(path)
+    else:
+        url = "https://api.github.com" + path
+    try:
+        post(url, body, token)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        print("comment not posted: {} ({})".format(url, exc))
+        return 0
+    print("comment posted on {}/{}#{}".format(owner, name, pr))
     return 0
 
 
