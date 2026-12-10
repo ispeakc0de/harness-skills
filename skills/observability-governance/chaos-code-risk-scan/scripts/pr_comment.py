@@ -21,7 +21,9 @@ import urllib.request
 from _common import normalize_repo_url
 
 _SEVERITY_ORDER = ("Critical", "High", "Medium", "Low")
-_TOP_SEVERITIES = {"Critical", "High"}
+_TOP_SEVERITIES = ("Critical", "High")
+_RISK_LIMIT = 5
+_PROXY_ORIGIN = re.compile(r"https?://[^/]+/proxy/([^/]+)")
 _BROKER_TOKEN_PREFIX = "hbroker-"
 _DEFAULT_BROKER = "http://127.0.0.1:8443"
 
@@ -128,16 +130,30 @@ def _risk_line(severity: str, finding: dict) -> str:
     return head + "."
 
 
+def _ui_origin(url: str) -> str:
+    """Public Harness host for a UI URL.
+
+    A delegate rewrites the execution URL to http://127.0.0.1:<port>/proxy/<host>/...
+    The comment link has to be the host after that prefix.
+    """
+    url = (url or "").strip()
+    proxied = _PROXY_ORIGIN.match(url)
+    if proxied:
+        return "https://{}".format(proxied.group(1))
+    matched = re.match(r"https?://[^/]+", url)
+    return matched.group(0).rstrip("/") if matched else ""
+
+
 def _scans_link() -> str:
     account = (os.environ.get("HARNESS_ACCOUNT_ID") or "").strip()
     org = (os.environ.get("HARNESS_ORG_ID") or os.environ.get("HARNESS_ORG") or "").strip()
     project = (os.environ.get("HARNESS_PROJECT_ID") or os.environ.get("HARNESS_PROJECT") or "").strip()
-    base = (os.environ.get("HARNESS_BASE_URL") or os.environ.get("HARNESS_UI_URL") or "").strip().rstrip("/")
     execution = (os.environ.get("HARNESS_EXECUTION_URL") or "").strip()
-    matched = re.match(r"(https?://[^/]+)/ng/account/([^/]+)/", execution)
+    configured = (os.environ.get("HARNESS_BASE_URL") or os.environ.get("HARNESS_UI_URL") or "").strip()
+    base = _ui_origin(configured) or _ui_origin(execution)
+    matched = re.search(r"/ng/account/([^/]+)/", execution)
     if matched:
-        base = base or matched.group(1)
-        account = account or matched.group(2)
+        account = account or matched.group(1)
     if not (account and org and project and base):
         return ""
     url = "{}/ng/account/{}/module/chaos/orgs/{}/projects/{}/scans/ci-risk".format(base, account, org, project)
@@ -160,13 +176,10 @@ def comment_body(scan: dict, findings: dict, rules=None, coverage=None, score=No
     rows = findings.get("findings") or []
     by_rule = _rule_severity(rules or {})
     grouped = {level: [] for level in _SEVERITY_ORDER}
-    other = []
     for finding in rows:
         level = _severity(finding, by_rule)
         if level:
             grouped[level].append(finding)
-        else:
-            other.append(finding)
     counts = {level: len(grouped[level]) for level in _SEVERITY_ORDER if grouped[level]}
     count_text = ", ".join("{} {}".format(counts[level], level.lower()) for level in _SEVERITY_ORDER if level in counts)
     noun = "resilience risk" if len(rows) == 1 else "resilience risks"
@@ -190,18 +203,17 @@ def comment_body(scan: dict, findings: dict, rules=None, coverage=None, score=No
     else:
         score_line = "**RR Score:** {}.".format(score)
     lines = ["# Harness CI Risk Scan", "", "---", "", summary, "", score_line, ""]
-    top = []
-    rest = []
-    for level in _SEVERITY_ORDER:
-        bucket = top if level in _TOP_SEVERITIES else rest
+    highlighted = []
+    for level in _TOP_SEVERITIES:
         for finding in grouped[level]:
-            bucket.append(_risk_line(level, finding))
-    for finding in other:
-        rest.append(_risk_line("", finding))
-    if top:
-        lines.extend(["## Top risks", "", *["- {}".format(item) for item in top], ""])
-    if rest:
-        lines.extend(["## Other risks", "", *["- {}".format(item) for item in rest], ""])
+            if len(highlighted) == _RISK_LIMIT:
+                break
+            highlighted.append(_risk_line(level, finding))
+        if len(highlighted) == _RISK_LIMIT:
+            break
+    if highlighted:
+        lines.extend(["- {}".format(item) for item in highlighted])
+        lines.append("")
     link = _scans_link()
     if link:
         lines.extend([link, ""])
