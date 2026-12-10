@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Post the CI scan summary as a GitHub pull request comment.
+"""Write the CI scan summary for the pipeline comment step.
 
-A missing token or a rejected request is printed and exits 0. The scan is
-already stored; this comment must not fail the run.
+The agent container never receives a GitHub token. This script writes
+/harness/pr-comment.md. The following Run step posts that file.
 
 Usage:
   pr_comment.py --repo REPO --pr N --scan scan.json --findings findings.json --rules rules.json --coverage coverage.json --score 42
@@ -10,23 +10,12 @@ Usage:
 
 import argparse
 import json
-import os
 import sys
-import urllib.error
-import urllib.request
-
-from _common import git_or_none, normalize_repo_url, unwrap_git_proxy
 
 _SEVERITY_ORDER = ("Critical", "High", "Medium", "Low")
 _TOP_SEVERITIES = {"Critical", "High"}
-
-
-def github_token() -> str:
-    for name in ("GITHUB_TOKEN", "GH_TOKEN", "DRONE_NETRC_PASSWORD"):
-        value = (os.environ.get(name) or "").strip()
-        if value and value.lower() != "null":
-            return value
-    return ""
+_COMMENT_MARKER = "<!-- harness-ci-risk-scan -->"
+_DEFAULT_OUT = "/harness/pr-comment.md"
 
 
 def _rule_severity(rules: dict) -> dict:
@@ -162,38 +151,6 @@ def comment_body(scan: dict, findings: dict, rules=None, coverage=None, score=No
     return "\n".join(lines)
 
 
-def github_repo(repo_url: str):
-    normalized = normalize_repo_url(repo_url) or ""
-    host, _, path = normalized.partition("/")
-    if host != "github.com" or "/" not in path:
-        return None
-    owner, _, name = path.partition("/")
-    if not owner or not name:
-        return None
-    return owner, name
-
-
-def proxy_base(repo: str):
-    origin = git_or_none(repo, "remote", "get-url", "origin") or ""
-    unwrapped = unwrap_git_proxy(origin)
-    if unwrapped == origin:
-        return None
-    prefix = origin[: len(origin) - len(unwrapped)].rstrip("/")
-    if not prefix:
-        return None
-    return prefix
-
-
-def post(url: str, body: str, token: str) -> None:
-    payload = json.dumps({"body": body}).encode("utf-8")
-    headers = {"Accept": "application/vnd.github+json", "Content-Type": "application/json"}
-    if token:
-        headers["Authorization"] = "Bearer {}".format(token)
-    request = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-    with urllib.request.urlopen(request, timeout=30) as response:
-        response.read()
-
-
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True)
@@ -203,6 +160,7 @@ def main(argv=None) -> int:
     parser.add_argument("--rules", default="", help="Rule catalog JSON. Supplies severity for each riskRuleId.")
     parser.add_argument("--coverage", default="", help="coverage.py JSON. Supplies the actionable fact count.")
     parser.add_argument("--score", default="", help="riskSummary.score from the stored scan. Empty prints not available.")
+    parser.add_argument("--out", default=_DEFAULT_OUT, help="Comment file the pipeline Run step posts.")
     args = parser.parse_args(argv)
 
     pr = args.pr.strip()
@@ -221,34 +179,14 @@ def main(argv=None) -> int:
     if args.coverage:
         with open(args.coverage, encoding="utf-8") as handle:
             coverage = json.load(handle)
-    source = (scan.get("source") or {}).get("codeRepository") or {}
-    repo = github_repo(source.get("repoURL") or "")
-    if repo is None:
-        print("comment skipped: repo URL is not github.com/org/repo ({})".format(source.get("repoURL")))
-        return 0
-    owner, name = repo
-    path = "/repos/{}/{}/issues/{}/comments".format(owner, name, pr)
     body = comment_body(scan, findings, rules, coverage, args.score)
-    token = github_token()
-    targets = []
-    if token:
-        targets.append(("https://api.github.com" + path, token))
-    broker = proxy_base(args.repo)
-    if broker:
-        targets.append((broker + "/api.github.com" + path, ""))
-    if not targets:
-        print("comment not posted: no GitHub token and origin is not the local git broker")
-        return 0
-    errors = []
-    for url, auth in targets:
-        try:
-            post(url, body, auth)
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            errors.append("{} ({})".format(url, exc))
-            continue
-        print("comment posted on {}/{}#{}".format(owner, name, pr))
-        return 0
-    print("comment not posted: {}".format("; ".join(errors)))
+    if _COMMENT_MARKER not in body:
+        body = _COMMENT_MARKER + "\n" + body
+    with open(args.out, "w", encoding="utf-8") as handle:
+        handle.write(body)
+        if not body.endswith("\n"):
+            handle.write("\n")
+    print("comment written to {}".format(args.out))
     return 0
 
 

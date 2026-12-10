@@ -16,7 +16,7 @@ description: >-
   scan, resilience review of this service.
 metadata:
   author: Harness
-  version: 1.0.5
+  version: 1.0.7
   mcp-server: harness-mcp-v2
   module: CHAOS
   summary: Scan a code repository for chaos-provable resilience risks and report them as a risk scan
@@ -399,7 +399,7 @@ text `null` means it is not set.
    baseline.
 2. `harness_execute` `submit_findings` once on that same identity, including
    `commitSHA`. An empty findings list still completes the scan. Submit once.
-   Then run `pr_comment.py` the same way as a newly created CI scan.
+   Then write the comment file the same way as a newly created CI scan.
 3. If the clone is missing, inventory cannot run, or submit fails,
    `harness_update` the same scan to `status` `ERRORED` and set `errorMessage`
    to the reason. Do not create a replacement scan.
@@ -411,25 +411,23 @@ When `CHAOS_RISK_SCAN_ID` is empty, create the scan as before:
    The first successful submission completes the scan; submit once. Do not wait for a review.
 3. If the response lists per-finding `errors`, report them. If the call fails with
    "not accepting findings", the scan was already completed; create a new scan.
-4. When this is a CI pull request scan, post the summary on the pull request
-   after findings are submitted. A comment failure does not undo the scan.
+4. When this is a CI pull request scan, write the summary to `/harness/pr-comment.md`
+   after findings are submitted. Do not call GitHub. The pipeline Run step posts
+   that file. A code scan does not write the file.
 
 ```bash
 python3 "$SKILL_DIR/scripts/pr_comment.py" --repo "$REPO" --pr "$DRONE_PULL_REQUEST" \
   --scan "$TMP/scan.json" --findings "$TMP/findings.json" \
-  --rules "$TMP/rules.json" --coverage "$TMP/coverage.json"
+  --rules "$TMP/rules.json" --coverage "$TMP/coverage.json" \
+  --out /harness/pr-comment.md
 ```
 
 After submit, `harness_get` the scan and pass `--score` with `riskSummary.score`
 when that field is present.
 
-Skip this when `DRONE_PULL_REQUEST` is empty or `null`. If the script prints
-`comment not posted` or `comment skipped`, say that in the summary and continue.
-The script posts only when `GITHUB_TOKEN`, `GH_TOKEN`, or `DRONE_NETRC_PASSWORD`
-is set. Do not fetch or decrypt a secret. `GITHUB_TOKEN` is the pipeline secret
-variable `git_token`, which the trigger sets to the GitHub connector's secret
-id. Harness decrypts it before this step starts. An empty value or the text
-`null` means the connector has no token secret.
+Skip this when `DRONE_PULL_REQUEST` is empty or `null`. Do not fetch or decrypt
+a secret, and do not call `api.github.com`. Say in the summary whether the file
+was written.
 
 ### Phase 10: Summarise
 
@@ -554,7 +552,7 @@ module and 100 per scan; the validator enforces both.
 | `the repository has no origin remote` | Add an `origin` remote; risks are keyed by repo URL |
 | Stored repo URL starts with `127.0.0.1/proxy/` | Use inventory `repo.repoURL`. The git broker prefix is not the repository |
 | Service identity ends in `-root` on a single-module repo | Use the module's `serviceIdentity`. `root` is only for the `.` module of a monorepo |
-| Pull request has no scan comment | `pr_comment.py` runs after submit and uses `GITHUB_TOKEN`, which the trigger fills from the GitHub connector token secret. A missing token prints `comment not posted` and the scan still stands |
+| Pull request has no scan comment | The skill writes `/harness/pr-comment.md`. The pipeline Run step `comment_on_pr` posts it, and only when `trigger.prNumber` is set. A code scan skips that step |
 | `snippet does not match the file` | Copy the snippet from the file at `HEAD`; check the line range covers it |
 | `names none of the rule faults` | Mention one of the rule's `spec.faults` in `resilienceTestingRec` |
 | `rule ... is not in the fetched rule list` | Re-fetch rules after creating one in Phase 5 |
