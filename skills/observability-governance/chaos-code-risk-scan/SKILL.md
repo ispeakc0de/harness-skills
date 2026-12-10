@@ -426,10 +426,10 @@ when that field is present.
 Skip this when `DRONE_PULL_REQUEST` is empty or `null`. If the script prints
 `comment not posted` or `comment skipped`, say that in the summary and continue.
 The script posts only when `GITHUB_TOKEN`, `GH_TOKEN`, or `DRONE_NETRC_PASSWORD`
-is set. Do not fetch or decrypt a secret. The trigger copies the GitHub
-connector's token secret into `GITHUB_TOKEN`, and Harness resolves that value
-before this step starts. An empty value or the text `null` means the connector
-has no token secret.
+is set. Do not fetch or decrypt a secret. `GITHUB_TOKEN` is the pipeline secret
+variable `git_token`, which the trigger sets to the GitHub connector's secret
+id. Harness decrypts it before this step starts. An empty value or the text
+`null` means the connector has no token secret.
 
 ### Phase 10: Summarise
 
